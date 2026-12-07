@@ -4,7 +4,7 @@ Fetches student and academic-staff counts from the ETER API, derives
 student-to-staff ratios at institution level and per ISCED-F broad field, and
 pushes them into the Fuseki stats graph as standalone observation nodes.
 
-Deliberately no Postgres table: the raw API payload is cached in MinIO (so a
+Deliberately no Postgres table: the raw API payload is cached in the object store (so a
 re-derive never needs the API) and the derived ratios live in Fuseki (so what
 you can query is exactly what serves the pipeline). Postgres is only read, once
 per run, to map ETER ids onto provider IRIs.
@@ -210,7 +210,7 @@ def _extract_records(payload: Any) -> List[Dict[str, Any]]:
 
 
 # --------------------------------------------------------------------------
-# MinIO cache
+# Object-store cache
 # --------------------------------------------------------------------------
 
 def cache_raw(minio_client: Minio, raw: bytes, *, year: int) -> Optional[str]:
@@ -219,7 +219,7 @@ def cache_raw(minio_client: Minio, raw: bytes, *, year: int) -> Optional[str]:
         return None
     if not minio_client.bucket_exists(MINIO_BUCKET_NAME):
         minio_client.make_bucket(MINIO_BUCKET_NAME)
-        logger.info("Created MinIO bucket %s", MINIO_BUCKET_NAME)
+        logger.info("Created bucket %s", MINIO_BUCKET_NAME)
 
     today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
     key = f"{MINIO_PREFIX}{today}/heis-{year}.json"

@@ -139,9 +139,9 @@ def fetch_bronze(
     source_uuid: UUID,
     file_path_stem: str,
 ) -> Optional[Dict[str, Any]]:
-    """Fetch source data from the provider, write to MinIO, return metadata.
+    """Fetch source data from the provider, write to the object store, return metadata.
 
-    The caller supplies `file_path_stem` — the MinIO object key without
+    The caller supplies `file_path_stem` — the object key without
     extension — so the orchestrator can co-locate related artefacts (e.g. the
     run log) under a shared timestamped name. Bronze just appends the
     extension inferred from the response content-type.
@@ -150,7 +150,7 @@ def fetch_bronze(
     """
     if not minio_client.bucket_exists(MINIO_BUCKET_NAME):
         minio_client.make_bucket(MINIO_BUCKET_NAME)
-        logger.info("Created MinIO bucket %s", MINIO_BUCKET_NAME)
+        logger.info("Created bucket %s", MINIO_BUCKET_NAME)
 
     row = db.execute(
         text("""
@@ -214,7 +214,7 @@ def fetch_bronze(
             content_type=content_type,
         )
     except S3Error as e:
-        logger.error("MinIO write failed: %s", e)
+        logger.error("Object store write failed: %s", e)
         return None
 
     logger.info("Bronze: wrote %s (%s bytes)", file_path, len(file_bytes))

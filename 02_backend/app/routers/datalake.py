@@ -212,7 +212,7 @@ async def download_datalake_file(
         except Exception as e:
             raise HTTPException(
                 status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-                detail=f"Failed to connect to MinIO: {str(e)}",
+                detail=f"Failed to connect to object store: {str(e)}",
             )
 
         file_name = file_path.split("/")[-1]

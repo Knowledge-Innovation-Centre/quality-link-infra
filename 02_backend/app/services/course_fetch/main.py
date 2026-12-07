@@ -72,7 +72,7 @@ def _upload_log(minio_client: Minio, object_key: str, content: str) -> None:
 def _build_file_path_stem(
     provider_uuid: UUID, source_version_uuid: UUID, source_uuid: UUID,
 ) -> str:
-    """MinIO object-key stem shared by the bronze data file and the run log.
+    """Object-key stem shared by the bronze data file and the run log.
 
     Layout: `datalake/courses/{provider}/{version}/{source}/{YYYY-MM-DD}/{YYYYMMDD_HHMMSS}`
     Bronze appends the content-type extension; the log appends `_log.txt`.
@@ -165,7 +165,7 @@ def run_silver_only(source_uuid: UUID, reindex: bool = True) -> dict:
 
     Mirrors `run_course_fetch`'s orchestration (advisory lock, transaction
     ledger, log capture) but skips bronze. The new transaction row's
-    `bronze_file_path` is set to the reused MinIO path so the ledger tells you
+    `bronze_file_path` is set to the reused object path so the ledger tells you
     exactly which file silver ran on.
 
     When `reindex` is True (default), the gold stage runs after a successful
