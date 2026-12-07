@@ -26,12 +26,12 @@ The backend is modular, not a single-file app. Layout:
 
 - `main.py` — FastAPI app factory. Mounts `routers/` and a separate public sub-app at `/api/v1` with wildcard CORS for the `credentials` router (so provider domains can fetch the QL public key), the `search` router (public read-only Meilisearch proxy) and the `edc` router (EDC issuer upload templates).
 - `cli.py` — Typer CLI entry point; assembles the groups defined under `cli/` (`provider`, `vocabulary`, `course`).
-- `cli/` — per-group command modules: `providers.py` (list / manifest / sources / refresh), `vocabulary.py` (fetch), `courses.py` (list / frame / fetch / silver / reindex / purge / edc — the course-pipeline ops), `eter.py` (fetch / show — ETER indicators).
+- `cli/` — per-group command modules: `providers.py` (list / manifest / sources / refresh / oauth / location), `vocabulary.py` (fetch), `courses.py` (list / frame / fetch / silver / reindex / purge / edc — the course-pipeline ops), `eter.py` (fetch / show — ETER indicators).
 - `config.py` — env-var loading (DB, S3 object store, Fuseki, Meilisearch, DEQAR, default vocabularies, graph IRIs).
 - `database.py` — SQLAlchemy engine + `SessionLocal`. Use `get_db` (FastAPI dep) in routers; open `SessionLocal()` directly in CLI commands and background tasks.
 - `routers/` — HTTP adapters only; delegate to services.
 - `services/` — business logic:
-  - `manifest.py` — DNS/`.well-known` discovery, validates manifest JSON/YAML, upserts `source_version` + `source` rows.
+  - `manifest.py` — DNS/`.well-known` discovery (plus local overrides from `provider_manifest_location`), validates manifest JSON/YAML, upserts `source_version` + `source` rows.
   - `providers.py` — provider list/detail + `resolve_provider_uuid` (accepts UUID, ETER id, DEQAR id).
   - `deqar.py` — refresh provider registry from DEQAR and push to the Fuseki reference graph.
   - `datalake.py` — `queue_provider_data`: validates a fetch request (lock state, version freshness) and schedules `run_course_fetch` via `BackgroundTasks`.
@@ -66,6 +66,8 @@ Concurrency control uses **Postgres advisory locks** (`services/locks.py`), not 
 - `source` — individual data source within a version (type, path, last fetch state).
 - `transaction` — processing log, unique per (provider, version, date).
 - `ql_cred` — QL signing keypair; the active one is served by `/api/v1/public-key`.
+- `provider_oauth_cred` — out-of-band OAuth 2.0 client credentials per (provider, token endpoint).
+- `provider_manifest_location` — locally maintained manifest locations per provider (bare domain → DNS TXT + `.well-known`; `http(s)://` URL → fetched directly, probe type `URL`). `prepare_test_combinations` puts them first, tagged `"override": true`; they live outside `provider.metadata` so a DEQAR refresh never overwrites them.
 
 ## Common Commands
 
@@ -119,6 +121,9 @@ python cli.py provider refresh  [--limit N] [--offset N]  # pull registry from D
 python cli.py provider oauth set    <UUID|ETER_ID|DEQAR_ID> --endpoint URL --client-id ID [--client-secret SECRET] [--scope SCOPE]
 python cli.py provider oauth list   <UUID|ETER_ID|DEQAR_ID>                  # show stored OAuth creds (secret masked)
 python cli.py provider oauth delete <UUID|ETER_ID|DEQAR_ID> --endpoint URL
+python cli.py provider location add    <UUID|ETER_ID|DEQAR_ID> <DOMAIN|URL> [--note TEXT] [--pull]  # local manifest override
+python cli.py provider location list   [<UUID|ETER_ID|DEQAR_ID>]                # omit provider → all overrides
+python cli.py provider location remove <UUID|ETER_ID|DEQAR_ID> <DOMAIN|URL>
 python cli.py vocabulary fetch  [SCHEME_URI ...]          # defaults to DEFAULT_VOCABULARIES
 
 python cli.py eter fetch --year YYYY [--country CC] [--from-cache] [--dry-run] [--reindex]

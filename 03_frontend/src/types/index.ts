@@ -125,6 +125,7 @@ export interface ManifestMethod {
   type: string
   check: boolean | null
   path: string | null
+  override?: boolean
 }
 
 export interface ProviderDetails {

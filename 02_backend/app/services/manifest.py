@@ -1,5 +1,6 @@
 import logging
-from typing import Optional, Tuple, List, Dict, Any
+import re
+from typing import Optional, Sequence, Tuple, List, Dict, Any
 from urllib.parse import urlparse
 from base64 import b64decode
 from uuid import UUID
@@ -102,14 +103,19 @@ def pull_manifest(provider_uuid: str, metadata: Dict, db: Session) -> Dict[str, 
 
     schac_identifier = extract_schac(metadata)
     website_link = metadata.get("website_link")
+    extra_locations = [
+        row["location"] for row in list_manifest_locations(db, provider_uuid)
+    ]
 
-    if not schac_identifier and not website_link:
+    if not schac_identifier and not website_link and not extra_locations:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Neither SCHAC identifier nor website found in metadata",
+            detail="Neither SCHAC identifier, website nor manifest location override found",
         )
 
-    test_combinations = prepare_test_combinations(schac_identifier, website_link)
+    test_combinations = prepare_test_combinations(
+        schac_identifier, website_link, extra_locations
+    )
 
     manifest_url = None
     manifest_data = None
@@ -129,6 +135,8 @@ def pull_manifest(provider_uuid: str, metadata: Dict, db: Session) -> Dict[str, 
             manifest_url, manifest_data = validate_manifest_url(get_txt_records(test["domain"]))
         elif test["type"] == ".well-known":
             manifest_url, manifest_data = check_well_known(test["domain"])
+        elif test["type"] == "URL":
+            manifest_url, manifest_data = validate_manifest_url(test["domain"])
 
         if manifest_url:
             test["path"] = manifest_url
@@ -382,15 +390,41 @@ def validate_manifest_url(url: str) -> Tuple[Optional[str], Optional[dict]]:
         return None, None
 
 
-def prepare_test_combinations(schac_identifier: Optional[str], website_link: Optional[str]) -> List[dict]:
+def prepare_test_combinations(
+    schac_identifier: Optional[str],
+    website_link: Optional[str],
+    extra_locations: Sequence[str] = (),
+) -> List[dict]:
+    """Build the ordered list of manifest probes for a provider.
+
+    Locally configured overrides (``extra_locations``) come first, so that a
+    working override wins over the DEQAR-derived probes; those follow as a
+    fallback. A location starting with ``http(s)://`` is fetched directly
+    (type ``URL``), anything else is a domain probed via DNS TXT and
+    ``.well-known``. Duplicate (domain, type) pairs are probed only once.
+    """
     tested_combinations: set = set()
     test_combinations: List[dict] = []
 
+    def add(domain: str, probe_type: str, override: bool = False) -> None:
+        if (domain, probe_type) in tested_combinations:
+            return
+        tested_combinations.add((domain, probe_type))
+        probe = {"domain": domain, "type": probe_type, "check": None, "path": None}
+        if override:
+            probe["override"] = True
+        test_combinations.append(probe)
+
+    for location in extra_locations:
+        if location.startswith(("https://", "http://")):
+            add(location, "URL", override=True)
+        else:
+            add(location, "DNS", override=True)
+            add(location, ".well-known", override=True)
+
     if schac_identifier:
-        test_combinations.append({"domain": schac_identifier, "type": "DNS", "check": None, "path": None})
-        tested_combinations.add((schac_identifier, "DNS"))
-        test_combinations.append({"domain": schac_identifier, "type": ".well-known", "check": None, "path": None})
-        tested_combinations.add((schac_identifier, ".well-known"))
+        add(schac_identifier, "DNS")
+        add(schac_identifier, ".well-known")
 
     if website_link:
         parsed_url = urlparse(website_link)
@@ -399,23 +433,97 @@ def prepare_test_combinations(schac_identifier: Optional[str], website_link: Opt
             parsed_url = urlparse(website_link)
 
         root_domain = parsed_url.netloc
-
-        if (root_domain, "DNS") not in tested_combinations:
-            test_combinations.append({"domain": root_domain, "type": "DNS", "check": None, "path": None})
-            tested_combinations.add((root_domain, "DNS"))
-        if (root_domain, ".well-known") not in tested_combinations:
-            test_combinations.append({"domain": root_domain, "type": ".well-known", "check": None, "path": None})
-            tested_combinations.add((root_domain, ".well-known"))
+        add(root_domain, "DNS")
+        add(root_domain, ".well-known")
 
         root_domain_no_www = root_domain.replace("www.", "")
-
-        if (root_domain_no_www, "DNS") not in tested_combinations:
-            test_combinations.append({"domain": root_domain_no_www, "type": "DNS", "check": None, "path": None})
-            tested_combinations.add((root_domain_no_www, "DNS"))
-        if (root_domain_no_www, ".well-known") not in tested_combinations:
-            test_combinations.append({"domain": root_domain_no_www, "type": ".well-known", "check": None, "path": None})
-            tested_combinations.add((root_domain_no_www, ".well-known"))
+        add(root_domain_no_www, "DNS")
+        add(root_domain_no_www, ".well-known")
 
     return test_combinations
 
 
+# --- locally maintained manifest locations (overrides) ----------------------
+
+_HOSTNAME_RE = re.compile(
+    r"^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9-]{2,63}$"
+)
+
+
+def normalise_manifest_location(value: str) -> str:
+    """Return the canonical form of a manifest location, or raise ValueError.
+
+    Accepts a bare hostname (``test.uni.eu``) or a full ``http(s)://`` URL. A URL
+    with no path (``https://test.uni.eu/``) is reduced to its hostname, so it is
+    probed like a domain (DNS TXT + ``.well-known``).
+    """
+    value = (value or "").strip()
+    parsed = urlparse(value)
+    if parsed.scheme and parsed.netloc:
+        if parsed.scheme not in ("https", "http"):
+            raise ValueError("Only http(s):// manifest URLs are supported")
+        if parsed.path not in ("", "/") or parsed.query:
+            return value
+        value = parsed.netloc
+
+    host = value.rstrip("/").lower()
+    if not _HOSTNAME_RE.match(host):
+        raise ValueError(
+            f"'{value}' is neither a hostname nor an http(s):// URL "
+            "(for a host with a port or a non-standard path, give the full manifest URL)"
+        )
+    return host
+
+
+def list_manifest_locations(
+    db: Session, provider_uuid: Optional[UUID] = None
+) -> List[Dict[str, Any]]:
+    """Manifest location overrides of one provider, or of all providers."""
+    rows = db.execute(
+        text("""
+            SELECT l.provider_uuid, p.provider_name, p.deqar_id, l.location, l.note, l.created_at
+            FROM provider_manifest_location l
+            JOIN provider p ON p.provider_uuid = l.provider_uuid
+            WHERE CAST(:provider_uuid AS uuid) IS NULL OR l.provider_uuid = CAST(:provider_uuid AS uuid)
+            ORDER BY p.provider_name, l.created_at
+        """),
+        {"provider_uuid": str(provider_uuid) if provider_uuid else None},
+    ).mappings().fetchall()
+    return [dict(row) for row in rows]
+
+
+def add_manifest_location(
+    db: Session, provider_uuid: UUID, location: str, note: Optional[str] = None
+) -> str:
+    """Add (or update the note of) a manifest location override.
+
+    Returns the normalised location; raises ValueError for invalid input.
+    """
+    location = normalise_manifest_location(location)
+    db.execute(
+        text("""
+            INSERT INTO provider_manifest_location (provider_uuid, location, note)
+            VALUES (:provider_uuid, :location, :note)
+            ON CONFLICT (provider_uuid, location) DO UPDATE SET note = EXCLUDED.note
+        """),
+        {"provider_uuid": str(provider_uuid), "location": location, "note": note},
+    )
+    db.commit()
+    return location
+
+
+def delete_manifest_location(db: Session, provider_uuid: UUID, location: str) -> bool:
+    """Remove a manifest location override; returns whether one was deleted."""
+    try:
+        location = normalise_manifest_location(location)
+    except ValueError:
+        location = (location or "").strip()
+    result = db.execute(
+        text("""
+            DELETE FROM provider_manifest_location
+            WHERE provider_uuid = :provider_uuid AND location = :location
+        """),
+        {"provider_uuid": str(provider_uuid), "location": location},
+    )
+    db.commit()
+    return bool(result.rowcount)

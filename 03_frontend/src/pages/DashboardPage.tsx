@@ -74,7 +74,9 @@ export default function DashboardPage() {
 
     return {
       domain: manifest.domain,
-      method: manifest.type === '.well-known' ? '.well-known' : 'DNS TXT',
+      method: (manifest.type === '.well-known' ? '.well-known'
+        : manifest.type === 'URL' ? 'Direct URL'
+        : 'DNS TXT') + (manifest.override ? ' (override)' : ''),
       status,
       message: manifest.check === true ? 'Manifest found' : manifest.check === false ? 'Manifest not found' : 'Skipped',
       manifestPath: manifest.path || undefined,

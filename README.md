@@ -188,6 +188,8 @@ PostgreSQL is initialised from `00_postgres/00_init.sql` with additive migration
 - `source` — individual data source within a version (type, path, last fetch state)
 - `transaction` — processing log, unique per (provider, version, date)
 - `ql_cred` — QL signing keypair; the active entry is served by `/api/v1/public-key`
+- `provider_oauth_cred` — out-of-band OAuth 2.0 client credentials per provider + token endpoint
+- `provider_manifest_location` — locally configured manifest locations (domains / URLs), probed before DEQAR-derived ones
 
 ## Services
 
@@ -339,7 +341,17 @@ docker-compose run --rm backend python cli.py provider list [SEARCH] [--with-dat
 docker-compose run --rm backend python cli.py provider manifest <UUID|ETER_ID|DEQAR_ID>  # run DNS + .well-known manifest discovery
 docker-compose run --rm backend python cli.py provider sources  <UUID|ETER_ID|DEQAR_ID>  # show manifest and latest version's sources
 docker-compose run --rm backend python cli.py provider fetch    <UUID|ETER_ID|DEQAR_ID>  # trigger data source ftech (bronze→silver→gold)
+docker-compose run --rm backend python cli.py provider location add    <UUID|ETER_ID|DEQAR_ID> <DOMAIN|URL> [--note TEXT] [--pull]
+docker-compose run --rm backend python cli.py provider location list   [<UUID|ETER_ID|DEQAR_ID>]
+docker-compose run --rm backend python cli.py provider location remove <UUID|ETER_ID|DEQAR_ID> <DOMAIN|URL>
 ```
+
+Manifest discovery normally probes the SCHAC code and website from DEQAR. `provider location`
+keeps extra manifest locations locally (table `provider_manifest_location`). They are probed
+**before** the DEQAR-derived ones and are not touched by `provider refresh`. A location is a
+bare domain (probed via DNS TXT + `.well-known`) or a full `http(s)://` manifest URL (fetched
+directly). Discovery stops at the first hit, so a working override wins. If the override fails,
+discovery falls back to the DEQAR probes. `--pull` runs discovery straight after adding.
 
 ### Courses
 
