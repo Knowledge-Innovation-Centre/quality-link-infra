@@ -54,7 +54,7 @@ QL-Pipeline provides:
 - **RDF storage** in Jena Fuseki with four named graphs (courses, reference, vocabulary, stats)
 - **EHESO indicators** — student-to-staff ratios per institution and per ISCED-F broad field, resolved onto each course in gold
 - **Full-text search** via Meilisearch
-- **Data lake** in MinIO for raw source snapshots
+- **Data lake** in RustFS (S3-compatible) for raw source snapshots
 - **Signing keypair** served publicly so providers can verify QL-signed payloads
 
 ## Architecture
@@ -75,7 +75,7 @@ Five Docker services orchestrated via `docker-compose.yml`, designed for [Coolif
         │                 │                │                 │
         ▼                 ▼                ▼                 ▼
 ┌──────────────┐  ┌──────────────┐  ┌──────────────┐  ┌──────────────┐
-│  PostgreSQL  │  │    MinIO     │  │ Jena Fuseki  │  │ Meilisearch  │
+│  PostgreSQL  │  │    RustFS    │  │ Jena Fuseki  │  │ Meilisearch  │
 │   Registry   │  │  Data Lake   │  │  Triplestore │  │   (external) │
 │  + advisory  │  │  (raw files) │  │  3 named     │  │  full-text   │
 │    locks     │  │              │  │  graphs      │  │  index       │
@@ -102,8 +102,8 @@ quality-link-infra/
 │   │   ├── routers/        # HTTP adapters (thin)
 │   │   ├── services/       # Business logic
 │   │   │   └── course_fetch/
-│   │   │       ├── bronze.py       # Raw → MinIO
-│   │   │       ├── silver.py       # MinIO → RDF → Fuseki
+│   │   │       ├── bronze.py       # Raw → RustFS
+│   │   │       ├── silver.py       # RustFS → RDF → Fuseki
 │   │   │       ├── gold.py         # Fuseki → JSON-LD → Meilisearch
 │   │   │       └── source_types/   # elm, ooapi, eduapi adapters
 │   │   └── schema/frame.json       # JSON-LD frame
@@ -201,8 +201,10 @@ A separate public sub-app is mounted at `/api/v1` with wildcard CORS, hosting th
 ### PostgreSQL
 Operational database. Schema is baked into the image from `00_postgres/*.sql`. Concurrency control (e.g. preventing overlapping manifest pulls for the same provider) uses session-scoped advisory locks via `pg_try_advisory_lock(ns, hashtext(key))`.
 
-### MinIO
-S3-compatible data lake. Raw source snapshots are organised as:
+### RustFS
+S3-compatible object store holding the data lake (it replaced MinIO, whose community edition is no longer maintained). The backend talks to it through the `minio` Python SDK over plain S3, so the connection settings keep their `MINIO_*` names. The web console listens on port 9001 at `/rustfs/console/`.
+
+Raw source snapshots are organised as:
 
 ```
 {bucket}/
@@ -216,6 +218,8 @@ S3-compatible data lake. Raw source snapshots are organised as:
 ```
 
 Per-run metadata (status, bronze file path, log file path, error message, …) lives in the `transaction` table; the data-lake layout no longer duplicates a `source_manifest.json`.
+
+**Upgrading an existing deployment that still has its data in MinIO?** Follow [docs/migrating-from-minio.md](docs/migrating-from-minio.md). Until that's done, the `minio` service and `minio_data` volume stay in `docker-compose.yml`.
 
 ### Apache Jena Fuseki
 Triplestore with TDB2 backend, using four named graphs:
@@ -233,12 +237,12 @@ a public Europe-wide data source that includes [institution-level micro-data](ht
 
 `python cli.py eter fetch --year YYYY` pulls student and academic-staff counts
 from the [EHESO micro-data API](https://eter-project.com/data/technical-documentation/general-api-information/)
-(open data, no credentials), caches the raw payload in MinIO, derives
+(open data, no credentials), caches the raw payload in RustFS, derives
 student-to-staff ratios, and writes them to the stats graph. It is **manual** —
 nothing schedules it — and each run covers one reference year, with later years
 winning at resolve time.
 
-There is deliberately no database table: the MinIO cache holds the untransformed
+There is deliberately no database table: the RustFS cache holds the untransformed
 payload (so a re-derive after a formula change never re-hits the API) and Fuseki
 holds the derived ratios (so what you can query is exactly what serves the
 pipeline). Use `eter show <provider>` to inspect what is stored.
@@ -347,7 +351,7 @@ python cli.py course purge [<URI|UUID>] [--provider <UUID|ETER_ID|DEQAR_ID>] [--
 `course purge` deletes each course's triples (the specification, its learning
 opportunity instances, their blank nodes and the `urn:uuid:` alias) from the Fuseki
 courses graph and the framed documents from the Meilisearch index. Bronze files in
-MinIO and the Postgres source/transaction state are left alone, so `course silver`
+RustFS and the Postgres source/transaction state are left alone, so `course silver`
 re-creates the courses from the last download. Use `--dry-run` to list the targets
 first; `--all` drops the whole courses graph and empties the index.
 
@@ -357,7 +361,7 @@ Provider identifiers accept a UUID, ETER id, or DEQAR id — they're resolved vi
 
 `run_course_fetch(provider, version, source, path)` is called by both the HTTP `queue_provider_data` endpoint (via a `BackgroundTask`) and the `provider fetch` CLI command. It opens its own `SessionLocal` and runs three stages:
 
-1. **Bronze** — fetch raw data from the provider source, convert to RDF (ELM), write to MinIO at `courses/{provider_uuid}/{source_version_uuid}/{source_uuid}/{YYYY-MM-DD}/...`
+1. **Bronze** — fetch raw data from the provider source, convert to RDF (ELM), write to RustFS at `courses/{provider_uuid}/{source_version_uuid}/{source_uuid}/{YYYY-MM-DD}/...`
 2. **Silver** — validate and enrich RDF data, upload to Fuseki's courses graph
 3. **Gold** — SPARQL → JSON-LD frame (`schema/frame.json`) → flat docs → Meilisearch index
 
@@ -429,9 +433,9 @@ services:
     ports:
       - "5432:5432"
 
-  minio:
+  rustfs:
     ports:
-      - "9001:9001"
+      - "9001:9001"   # console at http://localhost:9001/rustfs/console/
 
   backend:
     volumes:
@@ -486,7 +490,8 @@ docker-compose logs -f backend      # specific service
 | Volume          | Purpose                   |
 |-----------------|---------------------------|
 | postgres_data   | PostgreSQL database files |
-| minio_data      | Object storage data       |
+| rustfs_data     | Object storage data       |
+| minio_data      | Legacy MinIO data (remove after migration) |
 | fuseki_data     | Fuseki triplestore        |
 | meili_data      | Meilisearch (local dev)   |
 
@@ -513,10 +518,10 @@ Wait for `database system is ready to accept connections` in:
 docker-compose logs postgres
 ```
 
-### MinIO access denied
-Verify credentials match between `.env` and the container:
+### Object store access denied
+Verify the backend's credentials work against RustFS:
 ```bash
-docker-compose exec minio mc admin info local
+docker-compose exec rustfs sh -c 'rc alias set local http://localhost:9000 admin "$RUSTFS_SECRET_KEY" && rc bucket list local'
 ```
 
 ### Stuck provider lock
@@ -530,7 +535,7 @@ SELECT * FROM pg_locks WHERE locktype='advisory';
 - Change all default passwords in `.env` before deployment.
 - The main app's CORS is restricted to the configured frontend origin; the `/api/v1` sub-app uses wildcard CORS — only intentionally public, unauthenticated, read-only routes belong there.
 - Place services behind a reverse proxy (Caddy, nginx, Coolify) for TLS termination, and rate-limit `/api/v1/search` there — the app itself does not.
-- Do not expose the MinIO console publicly in production.
+- Do not expose the RustFS console publicly in production.
 - Keep the Meilisearch keys separate: `MEILISEARCH_SEARCH_KEY` (search action only, index-scoped) is what the public proxy sends; `MEILISEARCH_API_KEY` needs index/write permissions and must stay server-side.
 
 ## Branching

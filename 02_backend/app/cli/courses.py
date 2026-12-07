@@ -520,7 +520,7 @@ def courses_purge(
 
     Removes each course's own triples, its elm:learningOpportunity instances, their
     blank-node descendants and the `urn:uuid:… owl:sameAs …` alias, plus the framed
-    document in the search index. Nothing else is touched: the bronze files in MinIO
+    document in the search index. Nothing else is touched: the bronze files in the object store
     and the Postgres source/transaction state stay as they are, so `course silver`
     (or a new `course fetch`) re-creates the courses from the last download.
 

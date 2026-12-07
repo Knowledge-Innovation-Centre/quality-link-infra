@@ -15,7 +15,7 @@ Five Docker services orchestrated via `docker-compose.yml`, designed for Coolify
 - **Frontend** (`03_frontend/`) — React 18 + TypeScript + Vite + Tailwind dashboard
 - **Backend** (`02_backend/`) — FastAPI REST API + Typer admin CLI; hosts the ETL pipeline in-process
 - **PostgreSQL** (`00_postgres/`) — operational database; schema baked into the image via `00_init.sql` + migration files `0N_*.sql`
-- **MinIO** — S3-compatible data lake
+- **RustFS** — S3-compatible data lake. It replaced MinIO, but the backend still talks to it via the `minio` Python SDK, and the connection env vars keep their `MINIO_*` names. A legacy `minio` service and `minio_data` volume remain in compose only until the bucket has been mirrored over (`docs/migrating-from-minio.md`); then delete both.
 - **Jena Fuseki** — RDF triplestore (four named graphs: courses, reference, vocabulary, stats)
 
 Meilisearch is expected to run externally in production; add it via `docker-compose.override.yml` for local dev (see README). There is no longer a separate MageAI or Dragonfly/Redis service — ETL runs in-process in the backend, and per-provider concurrency is guarded by Postgres advisory locks.
@@ -27,7 +27,7 @@ The backend is modular, not a single-file app. Layout:
 - `main.py` — FastAPI app factory. Mounts `routers/` and a separate public sub-app at `/api/v1` with wildcard CORS for the `credentials` router (so provider domains can fetch the QL public key), the `search` router (public read-only Meilisearch proxy) and the `edc` router (EDC issuer upload templates).
 - `cli.py` — Typer CLI entry point; assembles the groups defined under `cli/` (`provider`, `vocabulary`, `course`).
 - `cli/` — per-group command modules: `providers.py` (list / manifest / sources / refresh), `vocabulary.py` (fetch), `courses.py` (list / frame / fetch / silver / reindex / purge / edc — the course-pipeline ops), `eter.py` (fetch / show — ETER indicators).
-- `config.py` — env-var loading (DB, MinIO, Fuseki, Meilisearch, DEQAR, default vocabularies, graph IRIs).
+- `config.py` — env-var loading (DB, S3 object store, Fuseki, Meilisearch, DEQAR, default vocabularies, graph IRIs).
 - `database.py` — SQLAlchemy engine + `SessionLocal`. Use `get_db` (FastAPI dep) in routers; open `SessionLocal()` directly in CLI commands and background tasks.
 - `routers/` — HTTP adapters only; delegate to services.
 - `services/` — business logic:
@@ -35,8 +35,8 @@ The backend is modular, not a single-file app. Layout:
   - `providers.py` — provider list/detail + `resolve_provider_uuid` (accepts UUID, ETER id, DEQAR id).
   - `deqar.py` — refresh provider registry from DEQAR and push to the Fuseki reference graph.
   - `datalake.py` — `queue_provider_data`: validates a fetch request (lock state, version freshness) and schedules `run_course_fetch` via `BackgroundTasks`.
-  - `course_fetch/` — the ETL pipeline: `bronze.py` downloads raw source data to MinIO, `silver.py` enriches to RDF and writes to Fuseki, `gold.py` frames JSON-LD and indexes into Meilisearch. Per-source-type adapters live in `course_fetch/source_types/` (`elm`, `ooapi`, `edu-api`).
-  - `eter.py` — ETER API client, MinIO raw-payload cache, student-to-staff ratio derivation, and the push into the Fuseki stats graph. **No Postgres table by design** — MinIO holds the raw payload and Fuseki the derived ratios; don't "fix" the missing table.
+  - `course_fetch/` — the ETL pipeline: `bronze.py` downloads raw source data to RustFS, `silver.py` enriches to RDF and writes to Fuseki, `gold.py` frames JSON-LD and indexes into Meilisearch. Per-source-type adapters live in `course_fetch/source_types/` (`elm`, `ooapi`, `edu-api`).
+  - `eter.py` — ETER API client, RustFS raw-payload cache, student-to-staff ratio derivation, and the push into the Fuseki stats graph. **No Postgres table by design** — RustFS holds the raw payload and Fuseki the derived ratios; don't "fix" the missing table.
   - `course_fetch/ratio.py` — gold-time resolution of the closest-matching ratio for a framed course.
   - `search.py` — read-only proxy to the Meilisearch `search` endpoint of `MEILISEARCH_INDEX`, using the search-only `MEILISEARCH_SEARCH_KEY` (never the master key; 503 if unset). Backs `GET|POST /api/v1/search`.
   - `edc.py` — builds an upload file for the web-based EDC issuer ("Upload JSON") from one framed course: `{"credential": …, "deliveryDetails": {"deliveryAddress": […]}}`, the course as `specifiedBy` (Qualification or LearningAchievementSpecification) of a LearningAchievement awarded by the publisher, optionally with one instance as `learningOpportunity`. Validated against the vendored EDC generic schema (`schema/edc/`, kept byte-identical to upstream) with `@context` and `issuer` relaxed **at load time in code** — don't edit the vendored schema files. `edc_image.py` renders the required display image (Pillow, DejaVu font from the image's `fonts-dejavu-core`, logo in `assets/`). Backs `GET /api/v1/courses/{uuid}/edc-template` (404 unknown course/instance, 422 with the schema errors when the course data can't yield a valid credential).
@@ -52,7 +52,7 @@ Concurrency control uses **Postgres advisory locks** (`services/locks.py`), not 
 
 `run_course_fetch(provider, version, source, path)` opens its own `SessionLocal` (it runs in a `BackgroundTask` after the HTTP response is sent, so it must not reuse the request session):
 
-1. **Bronze** — fetch raw data from the provider source, write to MinIO at `{bucket}/courses/{provider_uuid}/{source_version_uuid}/{source_uuid}/{YYYY-MM-DD}/...`.
+1. **Bronze** — fetch raw data from the provider source, write to RustFS at `{bucket}/courses/{provider_uuid}/{source_version_uuid}/{source_uuid}/{YYYY-MM-DD}/...`.
 2. **Silver** — parse into an RDF graph, enrich against the reference graph, and (when `SKILLDATA_API_URL` is set) call the Skilldata `analyze_course` API per course to fill missing learning outcomes / ESCO skills / ISCED-F / language; AI-populated predicates are recorded as `ql:aiEnrichedField`. Upload to Fuseki's courses graph.
 3. **Gold** — SPARQL → JSON-LD frame (`schema/frame.json`) → flat docs → Meilisearch index. Also resolves the closest-matching ETER student-to-staff ratio from the stats graph (ISCED-F broad field if covered, else institution-wide) into `studentStaffRatio` on each doc.
 4. Log a row in `transaction` (unique per provider+version+date).
@@ -129,7 +129,7 @@ python cli.py eter show  <UUID|ETER_ID|DEQAR_ID>          # stored ratios, all y
 Meilisearch on the next `course reindex`.
 
 `course purge` removes courses from the Fuseki courses graph and the Meilisearch
-index only — MinIO bronze files and the Postgres `source`/`transaction` state are
+index only — RustFS bronze files and the Postgres `source`/`transaction` state are
 untouched, so `course silver` re-creates what was purged. `--provider` matches on
 `dcterms:publisher`, so a course whose publisher was never set is only reachable via
 `--all` (which drops the graph and empties the index outright).
