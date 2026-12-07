@@ -14,6 +14,7 @@ The following data sources are supported:
 | [OOAPI](https://openonderwijsapi.nl/#/) | v5 & v6 |
 | [Edu-API](https://www.1edtech.org/standards/edu-api) | v1 |
 | [OCCAPI](https://occapi.uni-foundation.eu/specification/v2) | *work in progress* |
+| [MOOChub](https://github.com/MOOChub/schema) | v3 & v4 |
 
 The aggregator currently supports the following access control methods:
 
@@ -105,7 +106,7 @@ quality-link-infra/
 │   │   │       ├── bronze.py       # Raw → RustFS
 │   │   │       ├── silver.py       # RustFS → RDF → Fuseki
 │   │   │       ├── gold.py         # Fuseki → JSON-LD → Meilisearch
-│   │   │       └── source_types/   # elm, ooapi, eduapi adapters
+│   │   │       └── source_types/   # elm, ooapi, eduapi, moochub adapters
 │   │   └── schema/frame.json       # JSON-LD frame
 │   ├── requirements.in     # Source dependencies
 │   └── requirements.txt    # Pinned (compiled from .in)
@@ -365,7 +366,7 @@ Provider identifiers accept a UUID, ETER id, or DEQAR id — they're resolved vi
 2. **Silver** — validate and enrich RDF data, upload to Fuseki's courses graph
 3. **Gold** — SPARQL → JSON-LD frame (`schema/frame.json`) → flat docs → Meilisearch index
 
-Per-source-type adapters live in `services/course_fetch/source_types/` (`elm`, `ooapi`, `eduapi`). Each run is logged in the `transaction` table (unique per provider+version+date).
+Per-source-type adapters live in `services/course_fetch/source_types/` (`elm`, `ooapi`, `eduapi`, `moochub`). Each run is logged in the `transaction` table (unique per provider+version+date).
 
 ### Manifest Discovery Flow
 

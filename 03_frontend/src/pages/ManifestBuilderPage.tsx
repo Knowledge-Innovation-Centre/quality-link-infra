@@ -145,7 +145,7 @@ function buildManifest(
       }
 
       if (s.type === 'elm' && s.contentType) src.contentType = s.contentType
-      if ((s.type === 'ooapi' || s.type === 'edu-api') && s.pageSize)
+      if ((s.type === 'ooapi' || s.type === 'edu-api' || s.type === 'moochub') && s.pageSize)
         src.pageSize = Number(s.pageSize)
 
       const headers = Object.fromEntries(
@@ -276,13 +276,24 @@ function SourceCard({
             <select
               className="w-full px-2.5 py-1.5 border border-gray-300 rounded text-sm focus:outline-none focus:border-blue-600 focus:ring-1 focus:ring-blue-600/10"
               value={source.type}
-              onChange={(e) => update({ type: e.target.value, contentType: '', pageSize: '' })}
+              onChange={(e) =>
+                update({
+                  type: e.target.value,
+                  contentType: '',
+                  pageSize: '',
+                  // MOOChub only accepts version 3 or 4; drop anything else
+                  ...(e.target.value === 'moochub' && !['3', '4'].includes(source.version.trim())
+                    ? { version: '' }
+                    : {}),
+                })
+              }
             >
               <option value="">-- select --</option>
               <option value="elm">ELM (European Learning Model)</option>
               <option value="ooapi">OOAPI</option>
               <option value="edu-api">Edu-API</option>
               <option value="occapi">OCCAPI</option>
+              <option value="moochub">MOOChub</option>
             </select>
           </div>
           <div>
@@ -299,12 +310,24 @@ function SourceCard({
           </div>
           <div>
             <label className="block text-xs font-medium text-gray-700 mb-1">Version</label>
-            <input
-              type="text"
-              className="w-full px-2.5 py-1.5 border border-gray-300 rounded text-sm focus:outline-none focus:border-blue-600 focus:ring-1 focus:ring-blue-600/10"
-              value={source.version}
-              onChange={(e) => update({ version: e.target.value })}
-            />
+            {source.type === 'moochub' ? (
+              <select
+                className="w-full px-2.5 py-1.5 border border-gray-300 rounded text-sm focus:outline-none focus:border-blue-600 focus:ring-1 focus:ring-blue-600/10"
+                value={source.version}
+                onChange={(e) => update({ version: e.target.value })}
+              >
+                <option value="">-- auto-detect --</option>
+                <option value="3">3</option>
+                <option value="4">4</option>
+              </select>
+            ) : (
+              <input
+                type="text"
+                className="w-full px-2.5 py-1.5 border border-gray-300 rounded text-sm focus:outline-none focus:border-blue-600 focus:ring-1 focus:ring-blue-600/10"
+                value={source.version}
+                onChange={(e) => update({ version: e.target.value })}
+              />
+            )}
           </div>
           <div>
             <label className="block text-xs font-medium text-gray-700 mb-1">
@@ -368,10 +391,10 @@ function SourceCard({
           </div>
         )}
 
-        {(source.type === 'ooapi' || source.type === 'edu-api') && (
+        {(source.type === 'ooapi' || source.type === 'edu-api' || source.type === 'moochub') && (
           <div className="mt-4 pt-4 border-t border-gray-100">
             <h4 className="text-xs font-semibold text-gray-400 uppercase tracking-wide mb-2">
-              {source.type === 'ooapi' ? 'OOAPI' : 'Edu-API'} Options
+              {source.type === 'ooapi' ? 'OOAPI' : source.type === 'edu-api' ? 'Edu-API' : 'MOOChub'} Options
             </h4>
             <div className="max-w-[200px]">
               <label className="block text-xs font-medium text-gray-700 mb-1">Page Size</label>
@@ -393,7 +416,7 @@ function SourceCard({
                   type="number"
                   className="w-full px-2.5 py-1.5 border border-gray-300 rounded text-sm focus:outline-none focus:border-blue-600 focus:ring-1 focus:ring-blue-600/10"
                   min={1}
-                  placeholder="default 500"
+                  placeholder={source.type === 'moochub' ? 'server default' : 'default 500'}
                   value={source.pageSize}
                   onChange={(e) => update({ pageSize: e.target.value })}
                 />

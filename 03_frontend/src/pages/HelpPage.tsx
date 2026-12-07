@@ -98,6 +98,7 @@ export default function HelpPage() {
                     <li>OOAPI (Open Education API)</li>
                     <li>Edu-API</li>
                     <li>OCCAPI (Open Course Catalogue API)</li>
+                    <li>MOOChub (versions 3 and 4)</li>
                   </ul>
                   <p className="mt-4">
                     All formats are normalized to ELM during the aggregation process to 
@@ -164,7 +165,7 @@ export default function HelpPage() {
                     </div>
 
                     <div>
-                      <p className="mb-2"><strong>2. API Implementation:</strong> you can implement OOAPI, Edu-API or OCCAPI endpoints to provide course data.</p>
+                      <p className="mb-2"><strong>2. API Implementation:</strong> you can implement OOAPI, Edu-API, OCCAPI or MOOChub endpoints to provide course data.</p>
                       <p className="mb-2">Requirements: implement at least the required endpoints as specified in the Data Exchange Specification</p>
                       <p>Benefits: you can use existing API infrastructure or expose data real-time from existing systems; all data is normalised to ELM during aggregation</p>
                     </div>
@@ -235,7 +236,7 @@ export default function HelpPage() {
                   </h3>
                   <div className="space-y-4 text-gray-700 leading-relaxed">
                     <p>
-                      <strong>1.</strong> Publish your learning opportunities data in a supported format: <a href="https://europa.eu/europass/elm-browser/index.html" className="text-brand-base hover:underline">ELM</a>, <a href="https://openonderwijsapi.nl/#/" className="text-brand-base hover:underline">OOAPI</a>, <a href="https://www.1edtech.org/standards/edu-api" className="text-brand-base hover:underline">Edu-API</a> or <a href="https://occapi.uni-foundation.eu/" className="text-brand-base hover:underline">OCCAPI</a>. See the <a href="https://specs.quality-link.eu/data_exchange.html" className="text-brand-base hover:underline">Data Exchange Specification</a> for details.
+                      <strong>1.</strong> Publish your learning opportunities data in a supported format: <a href="https://europa.eu/europass/elm-browser/index.html" className="text-brand-base hover:underline">ELM</a>, <a href="https://openonderwijsapi.nl/#/" className="text-brand-base hover:underline">OOAPI</a>, <a href="https://www.1edtech.org/standards/edu-api" className="text-brand-base hover:underline">Edu-API</a>, <a href="https://occapi.uni-foundation.eu/" className="text-brand-base hover:underline">OCCAPI</a> or <a href="https://github.com/MOOChub/schema" className="text-brand-base hover:underline">MOOChub</a>. See the <a href="https://specs.quality-link.eu/data_exchange.html" className="text-brand-base hover:underline">Data Exchange Specification</a> for details.
                     </p>
 
                     <p>
