@@ -21,14 +21,19 @@ services:
     depends_on:
       - backend
 
+  # Schema is managed by Alembic migrations, applied by the backend on start
+  # (02_backend/app/migrations/).
   postgres:
-    build: ./00_postgres
+    image: postgres:18-alpine
     environment:
       POSTGRES_USER: quality_link
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
       POSTGRES_DB: backend
     healthcheck:
-      test: [ "CMD", "nc", "-z", "localhost", "5432" ]
+      test: [ "CMD", "pg_isready", "-U", "quality_link", "-d", "backend" ]
+      interval: 5s
+      timeout: 5s
+      retries: 10
     expose:
       - "5432"
     volumes:
@@ -106,10 +111,14 @@ services:
       ETER_API_URL: ${ETER_API_URL:-https://eter-project.com/api/4.0/}
       ETER_API_TIMEOUT: ${ETER_API_TIMEOUT:-120}
     depends_on:
-      - postgres
-      - rustfs
-      - fuseki
-      - meili
+      postgres:
+        condition: service_healthy  # migrations run on backend start
+      rustfs:
+        condition: service_started
+      fuseki:
+        condition: service_started
+      meili:
+        condition: service_started
     restart: unless-stopped
 
   fuseki:

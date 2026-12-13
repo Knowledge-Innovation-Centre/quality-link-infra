@@ -19,6 +19,11 @@ COPY ./app /app
 # Change the working directory to /app/app
 WORKDIR /app
 
+# Run DB migrations (alembic upgrade head) before the main command
+COPY docker-entrypoint.sh /docker-entrypoint.sh
+RUN chmod +x /docker-entrypoint.sh
+ENTRYPOINT ["/docker-entrypoint.sh"]
+
 # Expose port 8000 for FastAPI
 EXPOSE 8000
 

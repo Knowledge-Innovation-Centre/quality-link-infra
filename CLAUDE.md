@@ -14,7 +14,7 @@ Five Docker services orchestrated via `docker-compose.yml`, designed for Coolify
 
 - **Frontend** (`03_frontend/`) — React 18 + TypeScript + Vite + Tailwind dashboard
 - **Backend** (`02_backend/`) — FastAPI REST API + Typer admin CLI; hosts the ETL pipeline in-process
-- **PostgreSQL** (`00_postgres/`) — operational database; schema baked into the image via `00_init.sql` + migration files `0N_*.sql`
+- **PostgreSQL** — operational database (stock `postgres:18-alpine` image); schema managed by Alembic migrations in `02_backend/app/migrations/`, applied by the backend on start
 - **RustFS** — S3-compatible data lake. It replaced MinIO, but the backend still talks to it via the `minio` Python SDK, and the connection env vars keep their `MINIO_*` names. A legacy `minio` service and `minio_data` volume remain in compose only until the bucket has been mirrored over (`docs/migrating-from-minio.md`); then delete both.
 - **Jena Fuseki** — RDF triplestore (four named graphs: courses, reference, vocabulary, stats)
 
@@ -46,7 +46,7 @@ The backend is modular, not a single-file app. Layout:
 
 ### Locking model
 
-Concurrency control uses **Postgres advisory locks** (`services/locks.py`), not Redis. Locks are session-scoped (`pg_try_advisory_lock(ns, hashtext(key))`), so the manifest pull can commit mid-flight without releasing its lock. `NS_PULL_MANIFEST` is the only namespace today; add new ones as stable, never-renumbered integer constants. Always `release()` explicitly; connection death is the fallback.
+Concurrency control uses **Postgres advisory locks** (`services/locks.py`), not Redis. Locks are session-scoped (`pg_try_advisory_lock(ns, hashtext(key))`), so the manifest pull can commit mid-flight without releasing its lock. Namespaces today: `NS_PULL_MANIFEST` (1), `NS_COURSE_FETCH` (2), `NS_MIGRATIONS` (3, transaction-scoped, taken by `migrations/env.py`); add new ones as stable, never-renumbered integer constants. Always `release()` explicitly; connection death is the fallback.
 
 ### ETL flow (bronze → silver → gold)
 
@@ -59,7 +59,13 @@ Concurrency control uses **Postgres advisory locks** (`services/locks.py`), not 
 
 ### Database schema
 
-`00_postgres/00_init.sql` defines the baseline; `01_*`, `02_*`, `03_*.sql` are additive migrations applied at image build. Tables:
+Managed by **Alembic** (`02_backend/app/alembic.ini`, `02_backend/app/migrations/`). The backend image's entrypoint (`02_backend/docker-entrypoint.sh`) runs `alembic upgrade head` before uvicorn, so every deploy migrates automatically; a failing migration rolls back the whole upgrade (one transaction, transactional DDL) and the container exits instead of serving. Concurrent runners are serialised by an advisory xact lock in `env.py`. `docker compose exec backend …` bypasses the entrypoint.
+
+- `0001_baseline` is the schema of the former `00_postgres/*.sql` files, written idempotently so it also upgrades databases initialised from those files (any subset of the old manual migrations). Don't change it.
+- New migration: `cd 02_backend/app && alembic revision -m "add foo" --rev-id 000N` (sequential ids), raw SQL via `op.execute(...)` — no ORM models, so no autogenerate. Never edit a migration once deployed; add a new one. Write `downgrade()` where it's cheap.
+- Local, non-container backend: run `alembic upgrade head` from `02_backend/app` yourself.
+
+Tables:
 
 - `provider` — institution registry (DEQAR / ETER / SCHAC ids, manifest probe log in `manifest_json`).
 - `source_version` — a dated snapshot of a provider's manifest (`version_date` + `version_id`).
@@ -94,6 +100,7 @@ npm run lint
 cd 02_backend
 python -m venv venv && source venv/bin/activate
 pip install -r requirements.txt
+(cd app && alembic upgrade head)   # apply DB migrations
 uvicorn app.main:app --reload
 ```
 
