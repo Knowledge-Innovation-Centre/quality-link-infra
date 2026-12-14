@@ -4,6 +4,7 @@ uvicorn[standard]
 
 # Data stores
 sqlalchemy
+alembic
 psycopg2-binary
 minio
 

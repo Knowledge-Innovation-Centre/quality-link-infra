@@ -14,7 +14,7 @@ Five Docker services orchestrated via `docker-compose.yml`, designed for Coolify
 
 - **Frontend** (`03_frontend/`) — React 18 + TypeScript + Vite + Tailwind dashboard
 - **Backend** (`02_backend/`) — FastAPI REST API + Typer admin CLI; hosts the ETL pipeline in-process
-- **PostgreSQL** (`00_postgres/`) — operational database; schema baked into the image via `00_init.sql` + migration files `0N_*.sql`
+- **PostgreSQL** — operational database (stock `postgres:18-alpine` image); schema managed by Alembic migrations in `02_backend/app/migrations/`, applied by the backend on start
 - **RustFS** — S3-compatible data lake. It replaced MinIO, but the backend still talks to it via the `minio` Python SDK, and the connection env vars keep their `MINIO_*` names. A legacy `minio` service and `minio_data` volume remain in compose only until the bucket has been mirrored over (`docs/migrating-from-minio.md`); then delete both.
 - **Jena Fuseki** — RDF triplestore (four named graphs: courses, reference, vocabulary, stats)
 
@@ -26,16 +26,16 @@ The backend is modular, not a single-file app. Layout:
 
 - `main.py` — FastAPI app factory. Mounts `routers/` and a separate public sub-app at `/api/v1` with wildcard CORS for the `credentials` router (so provider domains can fetch the QL public key), the `search` router (public read-only Meilisearch proxy) and the `edc` router (EDC issuer upload templates).
 - `cli.py` — Typer CLI entry point; assembles the groups defined under `cli/` (`provider`, `vocabulary`, `course`).
-- `cli/` — per-group command modules: `providers.py` (list / manifest / sources / refresh), `vocabulary.py` (fetch), `courses.py` (list / frame / fetch / silver / reindex / purge / edc — the course-pipeline ops), `eter.py` (fetch / show — ETER indicators).
+- `cli/` — per-group command modules: `providers.py` (list / manifest / sources / refresh / oauth / location), `vocabulary.py` (fetch), `courses.py` (list / frame / fetch / silver / reindex / purge / edc — the course-pipeline ops), `eter.py` (fetch / show — ETER indicators).
 - `config.py` — env-var loading (DB, S3 object store, Fuseki, Meilisearch, DEQAR, default vocabularies, graph IRIs).
 - `database.py` — SQLAlchemy engine + `SessionLocal`. Use `get_db` (FastAPI dep) in routers; open `SessionLocal()` directly in CLI commands and background tasks.
 - `routers/` — HTTP adapters only; delegate to services.
 - `services/` — business logic:
-  - `manifest.py` — DNS/`.well-known` discovery, validates manifest JSON/YAML, upserts `source_version` + `source` rows.
+  - `manifest.py` — DNS/`.well-known` discovery (plus local overrides from `provider_manifest_location`), validates manifest JSON/YAML, upserts `source_version` + `source` rows.
   - `providers.py` — provider list/detail + `resolve_provider_uuid` (accepts UUID, ETER id, DEQAR id).
   - `deqar.py` — refresh provider registry from DEQAR and push to the Fuseki reference graph.
   - `datalake.py` — `queue_provider_data`: validates a fetch request (lock state, version freshness) and schedules `run_course_fetch` via `BackgroundTasks`.
-  - `course_fetch/` — the ETL pipeline: `bronze.py` downloads raw source data to RustFS, `silver.py` enriches to RDF and writes to Fuseki, `gold.py` frames JSON-LD and indexes into Meilisearch. Per-source-type adapters live in `course_fetch/source_types/` (`elm`, `ooapi`, `edu-api`).
+  - `course_fetch/` — the ETL pipeline: `bronze.py` downloads raw source data to RustFS, `silver.py` enriches to RDF and writes to Fuseki, `gold.py` frames JSON-LD and indexes into Meilisearch. Per-source-type adapters live in `course_fetch/source_types/` (`elm`, `ooapi`, `edu-api`, `moochub`). The `moochub` adapter handles MOOChub v3 and v4: manifest `version` must be `3`, `4` or empty; a `moochub-version` in the response `Content-Type` overrides it (warning on mismatch); with neither, the version is detected per item from its shape.
   - `eter.py` — ETER API client, RustFS raw-payload cache, student-to-staff ratio derivation, and the push into the Fuseki stats graph. **No Postgres table by design** — RustFS holds the raw payload and Fuseki the derived ratios; don't "fix" the missing table.
   - `course_fetch/ratio.py` — gold-time resolution of the closest-matching ratio for a framed course.
   - `search.py` — read-only proxy to the Meilisearch `search` endpoint of `MEILISEARCH_INDEX`, using the search-only `MEILISEARCH_SEARCH_KEY` (never the master key; 503 if unset). Backs `GET|POST /api/v1/search`.
@@ -46,7 +46,7 @@ The backend is modular, not a single-file app. Layout:
 
 ### Locking model
 
-Concurrency control uses **Postgres advisory locks** (`services/locks.py`), not Redis. Locks are session-scoped (`pg_try_advisory_lock(ns, hashtext(key))`), so the manifest pull can commit mid-flight without releasing its lock. `NS_PULL_MANIFEST` is the only namespace today; add new ones as stable, never-renumbered integer constants. Always `release()` explicitly; connection death is the fallback.
+Concurrency control uses **Postgres advisory locks** (`services/locks.py`), not Redis. Locks are session-scoped (`pg_try_advisory_lock(ns, hashtext(key))`), so the manifest pull can commit mid-flight without releasing its lock. Namespaces today: `NS_PULL_MANIFEST` (1), `NS_COURSE_FETCH` (2), `NS_MIGRATIONS` (3, transaction-scoped, taken by `migrations/env.py`); add new ones as stable, never-renumbered integer constants. Always `release()` explicitly; connection death is the fallback.
 
 ### ETL flow (bronze → silver → gold)
 
@@ -59,13 +59,21 @@ Concurrency control uses **Postgres advisory locks** (`services/locks.py`), not 
 
 ### Database schema
 
-`00_postgres/00_init.sql` defines the baseline; `01_*`, `02_*`, `03_*.sql` are additive migrations applied at image build. Tables:
+Managed by **Alembic** (`02_backend/app/alembic.ini`, `02_backend/app/migrations/`). The backend image's entrypoint (`02_backend/docker-entrypoint.sh`) runs `alembic upgrade head` before uvicorn, so every deploy migrates automatically; a failing migration rolls back the whole upgrade (one transaction, transactional DDL) and the container exits instead of serving. Concurrent runners are serialised by an advisory xact lock in `env.py`. `docker compose exec backend …` bypasses the entrypoint.
+
+- `0001_baseline` is the schema of the former `00_postgres/*.sql` files, written idempotently so it also upgrades databases initialised from those files (any subset of the old manual migrations). Don't change it.
+- New migration: `cd 02_backend/app && alembic revision -m "add foo" --rev-id 000N` (sequential ids), raw SQL via `op.execute(...)` — no ORM models, so no autogenerate. Never edit a migration once deployed; add a new one. Write `downgrade()` where it's cheap.
+- Local, non-container backend: run `alembic upgrade head` from `02_backend/app` yourself.
+
+Tables:
 
 - `provider` — institution registry (DEQAR / ETER / SCHAC ids, manifest probe log in `manifest_json`).
 - `source_version` — a dated snapshot of a provider's manifest (`version_date` + `version_id`).
 - `source` — individual data source within a version (type, path, last fetch state).
 - `transaction` — processing log, unique per (provider, version, date).
 - `ql_cred` — QL signing keypair; the active one is served by `/api/v1/public-key`.
+- `provider_oauth_cred` — out-of-band OAuth 2.0 client credentials per (provider, token endpoint).
+- `provider_manifest_location` — locally maintained manifest locations per provider (bare domain → DNS TXT + `.well-known`; `http(s)://` URL → fetched directly, probe type `URL`). `prepare_test_combinations` puts them first, tagged `"override": true`; they live outside `provider.metadata` so a DEQAR refresh never overwrites them.
 
 ## Common Commands
 
@@ -92,6 +100,7 @@ npm run lint
 cd 02_backend
 python -m venv venv && source venv/bin/activate
 pip install -r requirements.txt
+(cd app && alembic upgrade head)   # apply DB migrations
 uvicorn app.main:app --reload
 ```
 
@@ -119,6 +128,9 @@ python cli.py provider refresh  [--limit N] [--offset N]  # pull registry from D
 python cli.py provider oauth set    <UUID|ETER_ID|DEQAR_ID> --endpoint URL --client-id ID [--client-secret SECRET] [--scope SCOPE]
 python cli.py provider oauth list   <UUID|ETER_ID|DEQAR_ID>                  # show stored OAuth creds (secret masked)
 python cli.py provider oauth delete <UUID|ETER_ID|DEQAR_ID> --endpoint URL
+python cli.py provider location add    <UUID|ETER_ID|DEQAR_ID> <DOMAIN|URL> [--note TEXT] [--pull]  # local manifest override
+python cli.py provider location list   [<UUID|ETER_ID|DEQAR_ID>]                # omit provider → all overrides
+python cli.py provider location remove <UUID|ETER_ID|DEQAR_ID> <DOMAIN|URL>
 python cli.py vocabulary fetch  [SCHEME_URI ...]          # defaults to DEFAULT_VOCABULARIES
 
 python cli.py eter fetch --year YYYY [--country CC] [--from-cache] [--dry-run] [--reindex]

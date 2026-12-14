@@ -14,6 +14,7 @@ The following data sources are supported:
 | [OOAPI](https://openonderwijsapi.nl/#/) | v5 & v6 |
 | [Edu-API](https://www.1edtech.org/standards/edu-api) | v1 |
 | [OCCAPI](https://occapi.uni-foundation.eu/specification/v2) | *work in progress* |
+| [MOOChub](https://github.com/MOOChub/schema) | v3 & v4 |
 
 The aggregator currently supports the following access control methods:
 
@@ -88,11 +89,11 @@ The ETL runs as a FastAPI `BackgroundTask` (or synchronously via the CLI) — th
 
 ```
 quality-link-infra/
-├── 00_postgres/            # Postgres Dockerfile + schema/migrations
-│   ├── 00_init.sql
-│   └── 0N_*.sql            # Additive migrations applied at image build
 ├── 02_backend/             # FastAPI app + Typer admin CLI
+│   ├── docker-entrypoint.sh  # Runs DB migrations, then the app
 │   ├── app/
+│   │   ├── alembic.ini
+│   │   ├── migrations/     # Alembic DB migrations (versions/NNNN_*.py)
 │   │   ├── main.py         # App factory, mounts routers + /api/v1 sub-app
 │   │   ├── cli.py          # Typer entry point; assembles groups from cli/
 │   │   ├── cli/            # Per-group command modules (provider, vocabulary, course)
@@ -105,7 +106,7 @@ quality-link-infra/
 │   │   │       ├── bronze.py       # Raw → RustFS
 │   │   │       ├── silver.py       # RustFS → RDF → Fuseki
 │   │   │       ├── gold.py         # Fuseki → JSON-LD → Meilisearch
-│   │   │       └── source_types/   # elm, ooapi, eduapi adapters
+│   │   │       └── source_types/   # elm, ooapi, eduapi, moochub adapters
 │   │   └── schema/frame.json       # JSON-LD frame
 │   ├── requirements.in     # Source dependencies
 │   └── requirements.txt    # Pinned (compiled from .in)
@@ -180,13 +181,28 @@ The backend also accepts overrides for the three Fuseki graph IRIs and the defau
 
 ### Database Schema
 
-PostgreSQL is initialised from `00_postgres/00_init.sql` with additive migrations (`01_*.sql`, `02_*.sql`, …) applied at image build time. Tables:
+The schema is managed with [Alembic](https://alembic.sqlalchemy.org/) migrations in `02_backend/app/migrations/versions/`. The backend container runs `alembic upgrade head` on every start, before the API comes up, so deploys migrate the database automatically. The upgrade runs in a single transaction: if a migration fails, nothing is applied and the backend container exits (and stays unhealthy) instead of serving on a half-migrated schema.
+
+**Upgrading a deployment created with the old `00_postgres/*.sql` files:** nothing to do by hand. The first migration (`0001_baseline`) is idempotent and brings such a database to the current schema — including any of the old `0N_*.sql` files that were never applied — and then records it in `alembic_version`.
+
+**Adding a migration:**
+```bash
+cd 02_backend/app
+alembic revision -m "add foo column" --rev-id 0002   # sequential ids
+# edit migrations/versions/0002_add_foo_column.py: op.execute("ALTER TABLE ...")
+alembic upgrade head                                 # against your local DB
+```
+Migrations are raw SQL (the backend uses no ORM models, so there is no autogenerate). Never edit a migration that has been deployed — add a new one.
+
+Tables:
 
 - `provider` — institution registry (DEQAR / ETER / SCHAC identifiers; manifest probe log in `manifest_json`)
 - `source_version` — a dated snapshot of a provider's manifest (`version_date` + `version_id`)
 - `source` — individual data source within a version (type, path, last fetch state)
 - `transaction` — processing log, unique per (provider, version, date)
 - `ql_cred` — QL signing keypair; the active entry is served by `/api/v1/public-key`
+- `provider_oauth_cred` — out-of-band OAuth 2.0 client credentials per provider + token endpoint
+- `provider_manifest_location` — locally configured manifest locations (domains / URLs), probed before DEQAR-derived ones
 
 ## Services
 
@@ -199,7 +215,7 @@ Hosts both the REST API and the in-process ETL pipeline. Key modules:
 A separate public sub-app is mounted at `/api/v1` with wildcard CORS, hosting the routes that are meant to be reachable from any origin: the public key (fetched by provider domains) and the read-only Meilisearch search proxy. The main app's CORS middleware (`ScopedCORSMiddleware`) deliberately skips `/api/v1/*` so those preflights are answered by the sub-app's wildcard policy instead of being rejected as foreign origins.
 
 ### PostgreSQL
-Operational database. Schema is baked into the image from `00_postgres/*.sql`. Concurrency control (e.g. preventing overlapping manifest pulls for the same provider) uses session-scoped advisory locks via `pg_try_advisory_lock(ns, hashtext(key))`.
+Operational database, using the stock `postgres:18-alpine` image; the schema is applied by the backend's migrations (see [Database Schema](#database-schema)). Concurrency control (e.g. preventing overlapping manifest pulls for the same provider) uses session-scoped advisory locks via `pg_try_advisory_lock(ns, hashtext(key))`.
 
 ### RustFS
 S3-compatible object store holding the data lake (it replaced MinIO, whose community edition is no longer maintained). The backend talks to it through the `minio` Python SDK over plain S3, so the connection settings keep their `MINIO_*` names. The web console listens on port 9001 at `/rustfs/console/`.
@@ -338,7 +354,17 @@ docker-compose run --rm backend python cli.py provider list [SEARCH] [--with-dat
 docker-compose run --rm backend python cli.py provider manifest <UUID|ETER_ID|DEQAR_ID>  # run DNS + .well-known manifest discovery
 docker-compose run --rm backend python cli.py provider sources  <UUID|ETER_ID|DEQAR_ID>  # show manifest and latest version's sources
 docker-compose run --rm backend python cli.py provider fetch    <UUID|ETER_ID|DEQAR_ID>  # trigger data source ftech (bronze→silver→gold)
+docker-compose run --rm backend python cli.py provider location add    <UUID|ETER_ID|DEQAR_ID> <DOMAIN|URL> [--note TEXT] [--pull]
+docker-compose run --rm backend python cli.py provider location list   [<UUID|ETER_ID|DEQAR_ID>]
+docker-compose run --rm backend python cli.py provider location remove <UUID|ETER_ID|DEQAR_ID> <DOMAIN|URL>
 ```
+
+Manifest discovery normally probes the SCHAC code and website from DEQAR. `provider location`
+keeps extra manifest locations locally (table `provider_manifest_location`). They are probed
+**before** the DEQAR-derived ones and are not touched by `provider refresh`. A location is a
+bare domain (probed via DNS TXT + `.well-known`) or a full `http(s)://` manifest URL (fetched
+directly). Discovery stops at the first hit, so a working override wins. If the override fails,
+discovery falls back to the DEQAR probes. `--pull` runs discovery straight after adding.
 
 ### Courses
 
@@ -365,7 +391,7 @@ Provider identifiers accept a UUID, ETER id, or DEQAR id — they're resolved vi
 2. **Silver** — validate and enrich RDF data, upload to Fuseki's courses graph
 3. **Gold** — SPARQL → JSON-LD frame (`schema/frame.json`) → flat docs → Meilisearch index
 
-Per-source-type adapters live in `services/course_fetch/source_types/` (`elm`, `ooapi`, `eduapi`). Each run is logged in the `transaction` table (unique per provider+version+date).
+Per-source-type adapters live in `services/course_fetch/source_types/` (`elm`, `ooapi`, `eduapi`, `moochub`). Each run is logged in the `transaction` table (unique per provider+version+date).
 
 ### Manifest Discovery Flow
 
@@ -459,6 +485,7 @@ volumes:
 cd 02_backend
 python -m venv venv && source venv/bin/activate
 pip install -r requirements.txt
+(cd app && alembic upgrade head)   # apply DB migrations
 uvicorn app.main:app --reload
 ```
 

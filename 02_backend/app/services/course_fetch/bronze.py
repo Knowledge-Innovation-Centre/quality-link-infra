@@ -13,6 +13,7 @@ from config import MINIO_BUCKET_NAME
 from .source_types.base import DataSourceType
 from .source_types.eduapi import EduApiDataSource
 from .source_types.elm import ElmDataSource
+from .source_types.moochub import MoochubDataSource
 from .source_types.ooapi import OoapiDataSource
 
 logger = logging.getLogger(__name__)
@@ -21,6 +22,7 @@ HANDLERS = {
     "elm": ElmDataSource,
     "ooapi": OoapiDataSource,
     "edu-api": EduApiDataSource,
+    "moochub": MoochubDataSource,
 }
 
 

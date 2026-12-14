@@ -19,16 +19,22 @@ services:
       VITE_RECAPTCHA_SITE_KEY: ${VITE_RECAPTCHA_SITE_KEY}
       VITE_RECAPTCHA_ENABLED: ${VITE_RECAPTCHA_ENABLED:-true}
     depends_on:
-      - backend
+      backend:
+        condition: service_healthy
 
+  # Schema is managed by Alembic migrations, applied by the backend on start
+  # (02_backend/app/migrations/).
   postgres:
-    build: ./00_postgres
+    image: postgres:18-alpine
     environment:
       POSTGRES_USER: quality_link
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
       POSTGRES_DB: backend
     healthcheck:
-      test: [ "CMD", "nc", "-z", "localhost", "5432" ]
+      test: [ "CMD", "pg_isready", "-U", "quality_link", "-d", "backend" ]
+      interval: 5s
+      timeout: 5s
+      retries: 10
     expose:
       - "5432"
     volumes:
@@ -52,24 +58,6 @@ services:
       - "9001"  # web console at /rustfs/console/
     volumes:
       - rustfs_data:/data
-    restart: unless-stopped
-
-  # Legacy MinIO, kept only until its bucket has been mirrored into rustfs
-  # (see docs/migrating-from-minio.md). Remove together with minio_data.
-  minio:
-    image: alpine/minio:RELEASE.2025-10-15T17-29-55Z
-    environment:
-      MINIO_ROOT_USER: admin
-      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD}
-    user: root
-    entrypoint: /bin/sh
-    command: [ '-c', 'chown -R minio:minio /data && su minio -s /bin/sh -c "minio server /data --console-address 0.0.0.0:9001"' ]
-    healthcheck:
-      test: [ "CMD", "wget", "-q", "-O/dev/null", "http://127.0.0.1:9001" ]
-    expose:
-      - "9001"
-    volumes:
-      - minio_data:/data
     restart: unless-stopped
 
   backend:
@@ -106,10 +94,14 @@ services:
       ETER_API_URL: ${ETER_API_URL:-https://eter-project.com/api/4.0/}
       ETER_API_TIMEOUT: ${ETER_API_TIMEOUT:-120}
     depends_on:
-      - postgres
-      - rustfs
-      - fuseki
-      - meili
+      postgres:
+        condition: service_healthy  # migrations run on backend start
+      rustfs:
+        condition: service_started
+      fuseki:
+        condition: service_started
+      meili:
+        condition: service_started
     restart: unless-stopped
 
   fuseki:
@@ -148,6 +140,5 @@ volumes:
   fuseki_data:
   postgres_data:
   rustfs_data:
-  minio_data:  # legacy, see minio service
   meili_data:
 

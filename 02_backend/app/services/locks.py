@@ -20,6 +20,7 @@ logger = logging.getLogger(__name__)
 # Namespace constants. Stable integers — do not renumber once deployed.
 NS_PULL_MANIFEST = 1
 NS_COURSE_FETCH = 2
+NS_MIGRATIONS = 3  # transaction-scoped, taken by migrations/env.py
 
 
 def try_acquire(db: Session, namespace: int, key: str) -> bool:

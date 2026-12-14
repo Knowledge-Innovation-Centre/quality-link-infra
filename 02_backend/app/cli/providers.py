@@ -15,7 +15,12 @@ from services.deqar import (
     push_providers_to_fuseki,
     upsert_providers,
 )
-from services.manifest import refresh_manifest_for_provider
+from services.manifest import (
+    add_manifest_location,
+    delete_manifest_location,
+    list_manifest_locations,
+    refresh_manifest_for_provider,
+)
 from services.providers import (
     get_provider,
     list_providers,
@@ -26,6 +31,11 @@ from services.providers import (
 providers_app = typer.Typer(help="Provider and data source operations", no_args_is_help=True)
 oauth_app = typer.Typer(help="Manage out-of-band OAuth 2.0 client credentials", no_args_is_help=True)
 providers_app.add_typer(oauth_app, name="oauth")
+location_app = typer.Typer(
+    help="Manage locally configured manifest locations (probed before DEQAR-derived ones)",
+    no_args_is_help=True,
+)
+providers_app.add_typer(location_app, name="location")
 
 console = Console()
 
@@ -56,9 +66,12 @@ def _render_manifest_probes(probes: Optional[list]) -> Table:
             cell = "[red]miss[/red]"
         else:
             cell = "[dim]skipped[/dim]"
+        probe_type = probe.get("type") or "-"
+        if probe.get("override"):
+            probe_type += " [cyan](override)[/cyan]"
         table.add_row(
             probe.get("domain") or "-",
-            probe.get("type") or "-",
+            probe_type,
             cell,
             probe.get("path") or "-",
         )
@@ -118,17 +131,21 @@ def providers_refresh_manifest(
     provider: str = typer.Argument(..., help="Provider UUID, ETER id, or DEQAR id"),
 ) -> None:
     """
-    Run manifest discovery for a provider (DNS TXT + .well-known).
+    Run manifest discovery for a provider (local overrides, then DNS TXT +
+    .well-known on the DEQAR SCHAC code and website).
     """
 
     with SessionLocal() as db:
         provider_uuid = _resolve(db, provider)
+        _pull_and_report(db, provider_uuid)
 
-        try:
-            with console.status(f"Pulling manifest for {provider_uuid}..."):
-                result = refresh_manifest_for_provider(db, provider_uuid)
-        except HTTPException as e:
-            _die(str(e.detail))
+
+def _pull_and_report(db, provider_uuid: UUID) -> None:
+    try:
+        with console.status(f"Pulling manifest for {provider_uuid}..."):
+            result = refresh_manifest_for_provider(db, provider_uuid)
+    except HTTPException as e:
+        _die(str(e.detail))
 
     if result.get("status") == "busy":
         console.print(f"[yellow]{result.get('message')}[/yellow]")
@@ -384,3 +401,83 @@ def oauth_delete(
         console.print(f"[yellow]No OAuth credentials found[/yellow] for {provider_uuid} @ {endpoint}")
         raise typer.Exit(code=2)
 
+
+@location_app.command("add")
+def location_add(
+    provider: str = typer.Argument(..., help="Provider UUID, ETER id, or DEQAR id"),
+    location: str = typer.Argument(
+        ..., help="Domain (probed via DNS TXT + .well-known) or full http(s):// manifest URL"
+    ),
+    note: Optional[str] = typer.Option(None, "--note", help="Why this override exists"),
+    pull: bool = typer.Option(
+        False, "--pull", help="Run manifest discovery right after adding the location"
+    ),
+) -> None:
+    """
+    Add a manifest location for a provider. Local overrides are probed before
+    the DEQAR-derived SCHAC/website probes and survive DEQAR refreshes.
+    """
+    with SessionLocal() as db:
+        provider_uuid = _resolve(db, provider)
+        try:
+            location = add_manifest_location(db, provider_uuid, location, note)
+        except ValueError as e:
+            _die(str(e))
+        console.print(f"[green]Stored manifest location[/green] {location} for {provider_uuid}")
+
+        if pull:
+            _pull_and_report(db, provider_uuid)
+
+
+@location_app.command("list")
+def location_list(
+    provider: Optional[str] = typer.Argument(
+        None, help="Provider UUID, ETER id, or DEQAR id (omit to list all overrides)"
+    ),
+) -> None:
+    """List manifest location overrides of one provider, or of all providers."""
+    with SessionLocal() as db:
+        provider_uuid = _resolve(db, provider) if provider else None
+        rows = list_manifest_locations(db, provider_uuid)
+
+    if not rows:
+        console.print("[yellow]No manifest location overrides configured[/yellow]")
+        raise typer.Exit(code=2)
+
+    table = Table(title=f"Manifest location overrides — {len(rows)}")
+    if not provider_uuid:
+        table.add_column("Provider UUID", no_wrap=True)
+        table.add_column("DEQAR ID")
+        table.add_column("Name")
+    table.add_column("Location")
+    table.add_column("Note")
+    table.add_column("Added")
+    for row in rows:
+        cells = []
+        if not provider_uuid:
+            cells += [str(row["provider_uuid"]), row["deqar_id"] or "-", row["provider_name"] or "-"]
+        added = row["created_at"]
+        cells += [
+            row["location"],
+            row["note"] or "-",
+            added.isoformat()[:16].replace("T", " ") if added else "-",
+        ]
+        table.add_row(*cells)
+    console.print(table)
+
+
+@location_app.command("remove")
+def location_remove(
+    provider: str = typer.Argument(..., help="Provider UUID, ETER id, or DEQAR id"),
+    location: str = typer.Argument(..., help="Domain or URL, as shown by 'location list'"),
+) -> None:
+    """Remove a manifest location override from a provider."""
+    with SessionLocal() as db:
+        provider_uuid = _resolve(db, provider)
+        deleted = delete_manifest_location(db, provider_uuid, location)
+
+    if deleted:
+        console.print(f"[green]Removed[/green] manifest location {location} from {provider_uuid}")
+    else:
+        console.print(f"[yellow]No such manifest location[/yellow] for {provider_uuid}: {location}")
+        raise typer.Exit(code=2)
